@@ -20,16 +20,57 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tracing::info;
 
+/// One row of the Users table. Blocked users and IPs that don't belong to any
+/// listed user get their own rows so they can still be seen and unblocked.
 #[derive(Clone, PartialEq)]
-enum CurrentPanel {
-    Users,
-    Blocked,
+enum UserRow {
+    User(String),
+    BlockedUser(String),
+    BlockedIp(String),
+}
+
+fn user_rows(snapshot: &DashboardSnapshot) -> Vec<UserRow> {
+    let mut rows: Vec<UserRow> = snapshot
+        .user_ids
+        .iter()
+        .map(|u| UserRow::User(u.clone()))
+        .collect();
+
+    let listed_ips: HashSet<&str> = snapshot
+        .user_ids
+        .iter()
+        .filter_map(|u| snapshot.user_ips.get(u).map(|s| s.as_str()))
+        .collect();
+
+    let mut orphan_users: Vec<&String> = snapshot
+        .blocked_users
+        .iter()
+        .filter(|u| !snapshot.user_ids.contains(u))
+        .collect();
+    orphan_users.sort();
+    rows.extend(
+        orphan_users
+            .into_iter()
+            .map(|u| UserRow::BlockedUser(u.clone())),
+    );
+
+    let mut orphan_ips: Vec<&String> = snapshot
+        .blocked_ips
+        .iter()
+        .filter(|ip| !listed_ips.contains(ip.as_str()))
+        .collect();
+    orphan_ips.sort();
+    rows.extend(
+        orphan_ips
+            .into_iter()
+            .map(|ip| UserRow::BlockedIp(ip.clone())),
+    );
+
+    rows
 }
 
 pub struct TuiDashboard {
     table_state: TableState,
-    blocked_table_state: TableState,
-    active_panel: CurrentPanel,
     show_help: bool,
     show_models: bool,
 }
@@ -38,27 +79,18 @@ impl TuiDashboard {
     pub fn new() -> Self {
         Self {
             table_state: TableState::default(),
-            blocked_table_state: TableState::default(),
-            active_panel: CurrentPanel::Users,
             show_help: false,
             show_models: false,
         }
     }
 
     fn render(&mut self, f: &mut Frame, snapshot: &DashboardSnapshot) {
-        if self.active_panel == CurrentPanel::Users {
-            if snapshot.user_ids.is_empty() {
-                self.table_state.select(None);
-            } else if self.table_state.selected().is_none() {
-                self.table_state.select(Some(0));
-            }
-        } else {
-            let blocked_total = snapshot.blocked_ips.len() + snapshot.blocked_users.len();
-            if blocked_total == 0 {
-                self.blocked_table_state.select(None);
-            } else if self.blocked_table_state.selected().is_none() {
-                self.blocked_table_state.select(Some(0));
-            }
+        let rows = user_rows(snapshot);
+        match self.table_state.selected() {
+            _ if rows.is_empty() => self.table_state.select(None),
+            None => self.table_state.select(Some(0)),
+            Some(i) if i >= rows.len() => self.table_state.select(Some(rows.len() - 1)),
+            Some(_) => {}
         }
 
         let area = f.area();
@@ -81,34 +113,14 @@ impl TuiDashboard {
 
         let content_chunks = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(25),
-                Constraint::Percentage(40),
-                Constraint::Percentage(35),
-            ])
+            .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
             .split(main_chunks[1]);
 
         f.render_widget(self.render_backends(snapshot), content_chunks[0]);
         f.render_stateful_widget(
-            self.render_users(snapshot),
+            self.render_users(snapshot, &rows, content_chunks[1].width),
             content_chunks[1],
             &mut self.table_state,
-        );
-
-        let right_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-            .split(content_chunks[2]);
-
-        f.render_stateful_widget(
-            self.render_queues(snapshot, right_chunks[0].width),
-            right_chunks[0],
-            &mut self.table_state,
-        );
-        f.render_stateful_widget(
-            self.render_blocked(snapshot),
-            right_chunks[1],
-            &mut self.blocked_table_state,
         );
 
         f.render_widget(self.render_logs(snapshot, main_chunks[2]), main_chunks[2]);
@@ -126,16 +138,6 @@ impl TuiDashboard {
 
         let stats_line = vec![
             Span::styled(" all-llama-proxy ", Style::default().fg(Color::Cyan).bold()),
-            Span::raw(" | "),
-            Span::styled("Panel: ", Style::default().fg(Color::White)),
-            Span::styled(
-                if self.active_panel == CurrentPanel::Users {
-                    "USERS"
-                } else {
-                    "BLOCKED"
-                },
-                Style::default().fg(Color::Yellow).bold(),
-            ),
             Span::raw(" | "),
             Span::styled("Q: ", Style::default().fg(Color::Yellow)),
             Span::styled(
@@ -254,157 +256,134 @@ impl TuiDashboard {
         )
     }
 
-    fn render_users(&self, snapshot: &DashboardSnapshot) -> Table<'static> {
-        let rows: Vec<Row> = snapshot
-            .user_ids
-            .iter()
-            .map(|user| {
-                let queue_len = snapshot.queues_len.get(user).unwrap_or(&0)
-                    + snapshot.processing_counts.get(user).unwrap_or(&0);
-                let processed = snapshot.processed_counts.get(user).unwrap_or(&0);
-                let dropped = snapshot.dropped_counts.get(user).unwrap_or(&0);
-                let ip_str = snapshot.user_ips.get(user).cloned().unwrap_or_default();
-                let ip_ref = snapshot
-                    .user_ips
-                    .get(user)
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                let is_blocked = snapshot.blocked_users.contains(user.as_str())
-                    || snapshot.blocked_ips.contains(ip_ref);
-                let is_vip = snapshot.vip_list.contains(user);
-
-                let (sym, style) = if is_blocked {
-                    ("✖ ", Style::default().fg(Color::Red))
-                } else if is_vip {
-                    ("★ ", Style::default().fg(Color::Magenta))
-                } else if *snapshot.processing_counts.get(user).unwrap_or(&0) > 0 {
-                    ("▶ ", Style::default().fg(Color::Cyan))
-                } else if *snapshot.queues_len.get(user).unwrap_or(&0) > 0 {
-                    ("● ", Style::default().fg(Color::Green))
-                } else {
-                    ("○ ", Style::default().fg(Color::DarkGray))
-                };
-
-                let user_style = if is_blocked {
-                    Style::default()
-                        .fg(Color::Red)
-                        .add_modifier(Modifier::CROSSED_OUT)
-                } else if is_vip {
-                    Style::default().fg(Color::Magenta).bold()
-                } else {
-                    Style::default().fg(Color::White)
-                };
-
-                let mut spans = vec![
-                    Span::styled(sym, style),
-                    Span::styled(user.clone(), user_style),
-                ];
-                if is_vip {
-                    spans.push(Span::styled(
-                        " [VIP]",
-                        Style::default().fg(Color::Magenta).bold(),
-                    ));
-                }
-                if is_blocked {
-                    spans.push(Span::styled(
-                        " [BLOCKED]",
-                        Style::default().fg(Color::Red).bold(),
-                    ));
-                }
-
-                Row::new(vec![
-                    Cell::from(Line::from(spans)),
-                    Cell::from(ip_str).style(Style::default().fg(Color::Cyan)),
-                    Cell::from(queue_len.to_string()),
-                    Cell::from(processed.to_string()),
-                    Cell::from(dropped.to_string()),
-                ])
-            })
-            .collect();
-
-        Table::new(
-            rows,
-            [
-                Constraint::Percentage(45),
-                Constraint::Percentage(25),
-                Constraint::Percentage(10),
-                Constraint::Percentage(10),
-                Constraint::Percentage(10),
-            ],
-        )
-        .header(
-            Row::new(vec!["User ID", "Last IP", "Q", "Done", "Drop"])
-                .style(Style::default().fg(Color::Yellow).bold())
-                .bottom_margin(1),
-        )
-        .row_highlight_style(
-            Style::default()
-                .bg(Color::Rgb(40, 40, 40))
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol(">> ")
-        .block(
-            Block::default()
-                .title(" Active Users ")
-                .borders(Borders::ALL)
-                .border_style(if self.active_panel == CurrentPanel::Users {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                }),
-        )
-    }
-
-    fn render_queues(&self, snapshot: &DashboardSnapshot, available_width: u16) -> Table<'static> {
+    fn render_users(
+        &self,
+        snapshot: &DashboardSnapshot,
+        rows: &[UserRow],
+        available_width: u16,
+    ) -> Table<'static> {
         let total_queued = snapshot.queues_len.values().sum::<usize>()
             + snapshot.processing_counts.values().sum::<usize>();
-        let bar_max_width = ((available_width as f32) * 0.45) as usize;
+        // Inner width minus borders (2) and highlight symbol (3); Progress gets 22%.
+        let bar_max_width =
+            ((available_width.saturating_sub(5) as usize) * 22 / 100).saturating_sub(1);
+        let dash = || Cell::from("–").style(Style::default().fg(Color::DarkGray));
+        let blocked_style = Style::default().fg(Color::Red).bold();
 
-        let rows: Vec<Row> = snapshot
-            .user_ids
+        let table_rows: Vec<Row> = rows
             .iter()
-            .map(|user| {
-                let q_len = snapshot.queues_len.get(user).unwrap_or(&0)
-                    + snapshot.processing_counts.get(user).unwrap_or(&0);
-                let bar_len = if q_len > 0 {
-                    ((q_len as f32 / 20.0).min(1.0) * bar_max_width as f32) as usize
-                } else {
-                    0
-                };
-                let color = if snapshot.vip_list.contains(user) {
-                    Color::Magenta
-                } else if *snapshot.processing_counts.get(user).unwrap_or(&0) > 0 {
-                    Color::Cyan
-                } else {
-                    Color::Green
-                };
-                let bar = format!("{:<width$}", "⠿".repeat(bar_len), width = bar_max_width);
-                let pct = if total_queued > 0 {
-                    (q_len as f64 / total_queued as f64) * 100.0
-                } else {
-                    0.0
-                };
-                Row::new(vec![
-                    Cell::from(user.clone()),
-                    Cell::from(bar).style(Style::default().fg(color)),
-                    Cell::from(format!("{} ({:.0}%)", q_len, pct))
-                        .style(Style::default().fg(color).bold()),
-                ])
+            .map(|row| match row {
+                UserRow::User(user) => {
+                    let queued = *snapshot.queues_len.get(user).unwrap_or(&0);
+                    let processing = *snapshot.processing_counts.get(user).unwrap_or(&0);
+                    let q_len = queued + processing;
+                    let processed = snapshot.processed_counts.get(user).unwrap_or(&0);
+                    let dropped = snapshot.dropped_counts.get(user).unwrap_or(&0);
+                    let ip = snapshot.user_ips.get(user).cloned().unwrap_or_default();
+                    let user_blocked = snapshot.blocked_users.contains(user.as_str());
+                    let ip_blocked = !ip.is_empty() && snapshot.blocked_ips.contains(&ip);
+                    let is_vip = snapshot.vip_list.contains(user);
+
+                    let (sym, sym_style) = if is_vip {
+                        ("★ ", Style::default().fg(Color::Magenta))
+                    } else if processing > 0 {
+                        ("▶ ", Style::default().fg(Color::Cyan))
+                    } else if queued > 0 {
+                        ("● ", Style::default().fg(Color::Green))
+                    } else {
+                        ("○ ", Style::default().fg(Color::DarkGray))
+                    };
+                    let user_style = if is_vip {
+                        Style::default().fg(Color::Magenta).bold()
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    let mut spans = vec![
+                        Span::styled(sym, sym_style),
+                        Span::styled(user.clone(), user_style),
+                    ];
+                    if is_vip {
+                        spans.push(Span::styled(
+                            " [VIP]",
+                            Style::default().fg(Color::Magenta).bold(),
+                        ));
+                    }
+
+                    let bar_color = if is_vip {
+                        Color::Magenta
+                    } else if processing > 0 {
+                        Color::Cyan
+                    } else {
+                        Color::Green
+                    };
+                    let bar_len = if q_len > 0 {
+                        ((q_len as f32 / 20.0).min(1.0) * bar_max_width as f32) as usize
+                    } else {
+                        0
+                    };
+                    let pct = if total_queued > 0 {
+                        (q_len as f64 / total_queued as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+
+                    let blocked = match (user_blocked, ip_blocked) {
+                        (true, true) => "User+IP",
+                        (true, false) => "User",
+                        (false, true) => "IP",
+                        (false, false) => "",
+                    };
+
+                    Row::new(vec![
+                        Cell::from(Line::from(spans)),
+                        Cell::from(ip).style(Style::default().fg(Color::Cyan)),
+                        Cell::from("⠿".repeat(bar_len)).style(Style::default().fg(bar_color)),
+                        Cell::from(format!("{} ({:.0}%)", q_len, pct))
+                            .style(Style::default().fg(bar_color).bold()),
+                        Cell::from(processed.to_string()),
+                        Cell::from(dropped.to_string()),
+                        Cell::from(blocked).style(blocked_style),
+                    ])
+                }
+                UserRow::BlockedUser(user) => Row::new(vec![
+                    Cell::from(format!("  {}", user)).style(Style::default().fg(Color::Gray)),
+                    dash(),
+                    Cell::from(""),
+                    dash(),
+                    dash(),
+                    dash(),
+                    Cell::from("User").style(blocked_style),
+                ]),
+                UserRow::BlockedIp(ip) => Row::new(vec![
+                    Cell::from("  –").style(Style::default().fg(Color::DarkGray)),
+                    Cell::from(ip.clone()).style(Style::default().fg(Color::Cyan)),
+                    Cell::from(""),
+                    dash(),
+                    dash(),
+                    dash(),
+                    Cell::from("IP").style(blocked_style),
+                ]),
             })
             .collect();
 
         Table::new(
-            rows,
+            table_rows,
             [
-                Constraint::Percentage(30),
-                Constraint::Percentage(45),
                 Constraint::Percentage(25),
+                Constraint::Percentage(18),
+                Constraint::Percentage(22),
+                Constraint::Percentage(10),
+                Constraint::Percentage(8),
+                Constraint::Percentage(7),
+                Constraint::Percentage(10),
             ],
         )
         .header(
-            Row::new(vec!["User ID", "Progress", "Num"])
-                .style(Style::default().fg(Color::Yellow).bold())
-                .bottom_margin(1),
+            Row::new(vec![
+                "User ID", "Last IP", "Progress", "Q", "Done", "Drop", "Blocked",
+            ])
+            .style(Style::default().fg(Color::Yellow).bold())
+            .bottom_margin(1),
         )
         .row_highlight_style(
             Style::default()
@@ -414,59 +393,9 @@ impl TuiDashboard {
         .highlight_symbol(">> ")
         .block(
             Block::default()
-                .title(" Queue Status ")
-                .borders(Borders::ALL),
-        )
-    }
-
-    fn render_blocked(&self, snapshot: &DashboardSnapshot) -> Table<'static> {
-        let mut items = Vec::new();
-        for ip in snapshot.blocked_ips.iter() {
-            items.push(("IP", ip.clone()));
-        }
-        for user in snapshot.blocked_users.iter() {
-            items.push(("USER", user.clone()));
-        }
-        items.sort_by(|a, b| a.1.cmp(&b.1));
-
-        let rows: Vec<Row> = items
-            .iter()
-            .map(|(kind, val)| {
-                Row::new(vec![
-                    Cell::from(kind.to_string()).style(if *kind == "IP" {
-                        Style::default().fg(Color::Cyan)
-                    } else {
-                        Style::default().fg(Color::Magenta)
-                    }),
-                    Cell::from(val.clone()),
-                ])
-            })
-            .collect();
-
-        Table::new(
-            rows,
-            [Constraint::Percentage(30), Constraint::Percentage(70)],
-        )
-        .header(
-            Row::new(vec!["Type", "Value"])
-                .style(Style::default().fg(Color::Yellow).bold())
-                .bottom_margin(1),
-        )
-        .row_highlight_style(
-            Style::default()
-                .bg(Color::Rgb(40, 40, 40))
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol(">> ")
-        .block(
-            Block::default()
-                .title(" Blocked Items ")
+                .title(" Users ")
                 .borders(Borders::ALL)
-                .border_style(if self.active_panel == CurrentPanel::Blocked {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                }),
+                .border_style(Style::default().fg(Color::Yellow)),
         )
     }
 
@@ -511,13 +440,20 @@ impl TuiDashboard {
     }
 
     fn render_help(&self) -> Paragraph<'static> {
-        Paragraph::new(" Tab: Switch | p: VIP | x: Block User | X: Block IP | u: Unblock | m: Models | q: Quit")
-            .block(Block::default().borders(Borders::ALL).title_bottom(Line::from(format!(" v{} ", env!("CARGO_PKG_VERSION"))).alignment(Alignment::Right)))
+        Paragraph::new(" p: VIP | x: Block User | X: Block IP | u: Unblock | m: Models | q: Quit")
+            .block(Block::default().borders(Borders::ALL).title_bottom(
+                Line::from(format!(" v{} ", env!("CARGO_PKG_VERSION"))).alignment(Alignment::Right),
+            ))
     }
 
     fn render_detailed_help(&self) -> Paragraph<'static> {
-        Paragraph::new("\n  VIP: 'p' | BLOCK: 'x' (User) / 'X' (IP) | UNBLOCK: 'u'\n  PANELS: 'Tab' | MODELS: 'm' | QUIT: 'q' or 'Esc'\n\n  ★ VIP | ✖ Blocked | ▶ Processing | ● Queued").block(Block::default().title(" Help ").borders(Borders::ALL)).style(Style::default().fg(Color::Gray))
+        Paragraph::new("\n  VIP: 'p' | BLOCK: 'x' (User) / 'X' (IP) | UNBLOCK: 'u'\n  MODELS: 'm' | QUIT: 'q' or 'Esc'\n\n  ★ VIP | ▶ Processing | ● Queued").block(Block::default().title(" Help ").borders(Borders::ALL)).style(Style::default().fg(Color::Gray))
     }
+}
+
+fn selected_row(dashboard: &TuiDashboard, snapshot: &DashboardSnapshot) -> Option<UserRow> {
+    let i = dashboard.table_state.selected()?;
+    user_rows(snapshot).into_iter().nth(i)
 }
 
 #[derive(Parser, Debug)]
@@ -645,112 +581,56 @@ async fn main() {
                     }
                     KeyCode::Char('?') => dashboard.show_help = !dashboard.show_help,
                     KeyCode::Char('m') => dashboard.show_models = !dashboard.show_models,
-                    KeyCode::Tab | KeyCode::Char('l') | KeyCode::Char('h') => {
-                        dashboard.active_panel = match dashboard.active_panel {
-                            CurrentPanel::Users => CurrentPanel::Blocked,
-                            CurrentPanel::Blocked => CurrentPanel::Users,
-                        };
-                    }
                     KeyCode::Char('p') => {
-                        if dashboard.active_panel == CurrentPanel::Users {
-                            if let Some(i) = dashboard.table_state.selected() {
-                                if i < state.user_ids.len() {
-                                    let user_id = state.user_ids[i].clone();
-                                    let user_id_clone = user_id.clone();
-                                    if cmd_tx.send(DashboardCmd::ToggleVip(user_id)).await.is_err() {
-                                        break;
-                                    }
-                                    let mut vip_list = state.vip_list.clone();
-                                    if vip_list.contains(&user_id_clone) {
-                                        vip_list.retain(|u| u != &user_id_clone);
-                                    } else {
-                                        vip_list.push(user_id_clone);
-                                    }
-                                    state.vip_list = vip_list;
-                                }
+                        if let Some(UserRow::User(user_id)) = selected_row(&dashboard, &state) {
+                            if cmd_tx.send(DashboardCmd::ToggleVip(user_id.clone())).await.is_err() {
+                                break;
+                            }
+                            if state.vip_list.contains(&user_id) {
+                                state.vip_list.retain(|u| u != &user_id);
+                            } else {
+                                state.vip_list.push(user_id);
                             }
                         }
                     }
                     KeyCode::Char('x') => {
-                        if dashboard.active_panel == CurrentPanel::Users {
-                            if let Some(i) = dashboard.table_state.selected() {
-                                if i < state.user_ids.len() {
-                                    let user_id = state.user_ids[i].clone();
-                                    let _ = cmd_tx.send(DashboardCmd::BlockUser(user_id)).await;
-                                }
-                            }
+                        if let Some(UserRow::User(user_id)) = selected_row(&dashboard, &state) {
+                            let _ = cmd_tx.send(DashboardCmd::BlockUser(user_id)).await;
                         }
                     }
                     KeyCode::Char('X') => {
-                        if dashboard.active_panel == CurrentPanel::Users {
-                            if let Some(i) = dashboard.table_state.selected() {
-                                if i < state.user_ids.len() {
-                                    let user_id = &state.user_ids[i];
-                                    if let Some(ip) = state.user_ips.get(user_id) {
-                                        let _ = cmd_tx.send(DashboardCmd::BlockIp(ip.clone())).await;
-                                    }
-                                }
+                        if let Some(UserRow::User(user_id)) = selected_row(&dashboard, &state) {
+                            if let Some(ip) = state.user_ips.get(&user_id) {
+                                let _ = cmd_tx.send(DashboardCmd::BlockIp(ip.clone())).await;
                             }
                         }
                     }
-                    KeyCode::Char('u') => {
-                        if dashboard.active_panel == CurrentPanel::Blocked {
-                            if let Some(i) = dashboard.blocked_table_state.selected() {
-                                let mut items = Vec::new();
-                                for ip in state.blocked_ips.iter() {
-                                    items.push(("IP", ip.to_string()));
-                                }
-                                for user in state.blocked_users.iter() {
-                                    items.push(("USER", user.clone()));
-                                }
-                                items.sort_by(|a, b| a.1.cmp(&b.1));
-                                if i < items.len() {
-                                    let (kind, value) = &items[i];
-                                    if *kind == "IP" {
-                                        let _ = cmd_tx.send(DashboardCmd::UnblockIp(value.clone())).await;
-                                    } else {
-                                        let _ = cmd_tx.send(DashboardCmd::UnblockUser(value.clone())).await;
-                                    }
-                                }
+                    KeyCode::Char('u') => match selected_row(&dashboard, &state) {
+                        Some(UserRow::User(user_id)) => {
+                            if let Some(ip) = state.user_ips.get(&user_id) {
+                                let _ = cmd_tx.send(DashboardCmd::UnblockIp(ip.clone())).await;
                             }
-                        } else if dashboard.active_panel == CurrentPanel::Users {
-                            if let Some(i) = dashboard.table_state.selected() {
-                                if i < state.user_ids.len() {
-                                    let user_id = &state.user_ids[i];
-                                    if let Some(ip) = state.user_ips.get(user_id) {
-                                        let _ = cmd_tx.send(DashboardCmd::UnblockIp(ip.clone())).await;
-                                    }
-                                    let _ = cmd_tx.send(DashboardCmd::UnblockUser(user_id.clone())).await;
-                                }
-                            }
+                            let _ = cmd_tx.send(DashboardCmd::UnblockUser(user_id)).await;
                         }
-                    }
+                        Some(UserRow::BlockedUser(user_id)) => {
+                            let _ = cmd_tx.send(DashboardCmd::UnblockUser(user_id)).await;
+                        }
+                        Some(UserRow::BlockedIp(ip)) => {
+                            let _ = cmd_tx.send(DashboardCmd::UnblockIp(ip)).await;
+                        }
+                        None => {}
+                    },
                     KeyCode::Up | KeyCode::Char('k') => {
-                        if dashboard.active_panel == CurrentPanel::Users {
-                            let i = dashboard.table_state.selected().unwrap_or(0).saturating_sub(1);
-                            dashboard.table_state.select(Some(i));
-                        } else {
-                            let i = dashboard.blocked_table_state.selected().unwrap_or(0).saturating_sub(1);
-                            dashboard.blocked_table_state.select(Some(i));
-                        }
+                        let i = dashboard.table_state.selected().unwrap_or(0).saturating_sub(1);
+                        dashboard.table_state.select(Some(i));
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if dashboard.active_panel == CurrentPanel::Users {
-                            let len = state.user_ids.len();
-                            if len > 0 {
-                                let i = dashboard.table_state.selected()
-                                    .map(|s| (s + 1).min(len.saturating_sub(1)))
-                                    .unwrap_or(0);
-                                dashboard.table_state.select(Some(i));
-                            }
-                        } else {
-                            let len = state.blocked_ips.len() + state.blocked_users.len();
-                            if len > 0 {
-                                let i = dashboard.blocked_table_state.selected()
-                                    .map(|s| (s + 1).min(len.saturating_sub(1)))
-                                    .unwrap_or(0);
-                                dashboard.blocked_table_state.select(Some(i));
-                            }
+                        let len = user_rows(&state).len();
+                        if len > 0 {
+                            let i = dashboard.table_state.selected()
+                                .map(|s| (s + 1).min(len - 1))
+                                .unwrap_or(0);
+                            dashboard.table_state.select(Some(i));
                         }
                     }
                     _ => {}
