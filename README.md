@@ -23,6 +23,7 @@
 - **OpenAI Compatibility**: Supports standard OpenAI-compatible endpoints.
 - **Async Architecture**: Built on `tokio` and `axum` for high concurrency.
 - **Model Aliases**: Support model aliases to map legacy model requests & allow renaming models.
+- **Sticky or Balanced Routing per Model**: By default a user's requests for a model stay on the same backend, so consecutive requests reuse its KV cache. Set `sticky: false` on a model in `models.yaml` to send each request to the least-loaded backend instead — useful for models that mostly serve small, unrelated requests.
 - **Model Keep Alive**: The proxy ensures that the configured models are loaded on the backends. It periodically sends a 1-token chat completion to `/v1/chat/completions`, which works with both Ollama and llama.cpp. Keeping a model resident afterwards is up to the backend — set `OLLAMA_KEEP_ALIVE=-1` on Ollama hosts to prevent the default 5-minute unload.
 
 ![Screenshot of TUI](screenshot.png)

@@ -5,6 +5,9 @@ models:
       - http://10.137.1.1:11434
       - http://10.137.1.2:11434
     max_concurrent_requests: 3  # allow up to 3 simultaneous requests per backend (default: 1)
+    sticky: true  # default: true; a user's requests stay on one backend to reuse its kv cache.
+                  # Set to false to send each request to the least-loaded backend instead
+                  # (useful for models that mostly serve small, unrelated requests).
     aliases:
       - "gpt-oss"
       - "gpt-oss:120b"

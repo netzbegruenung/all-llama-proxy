@@ -275,9 +275,20 @@ pub struct ParsedModel {
     /// Set to false for embedding models that don't support keep-alive
     #[serde(default = "default_keep_alive")]
     pub keep_alive: bool,
+
+    /// Whether a user's requests for this model stick to one backend
+    /// (default: true), which lets consecutive requests reuse the kv cache.
+    /// Set to false for models that mostly serve small, unrelated requests:
+    /// each request then goes to the least-loaded backend instead.
+    #[serde(default = "default_sticky")]
+    pub sticky: bool,
 }
 
 fn default_keep_alive() -> bool {
+    true
+}
+
+fn default_sticky() -> bool {
     true
 }
 

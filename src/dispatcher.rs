@@ -591,6 +591,8 @@ enum ModelRoute {
     Ready {
         model: String,
         backend_indices: Vec<usize>,
+        /// `sticky` setting of the model (see [`pick_backend_idx`]).
+        sticky: bool,
     },
 }
 
@@ -617,10 +619,10 @@ fn route_model(
             return ModelRoute::Unavailable(requested_model.unwrap_or("unknown").to_string());
         }
     };
-    let max_concurrency = config
+    let (max_concurrency, sticky) = config
         .get_model(&model)
-        .map(|m| m.max_concurrent_requests)
-        .unwrap_or(1);
+        .map(|m| (m.max_concurrent_requests, m.sticky))
+        .unwrap_or((1, true));
     drop(config);
 
     let eligible: Vec<usize> = online_indices
@@ -655,7 +657,45 @@ fn route_model(
         ModelRoute::Ready {
             model,
             backend_indices,
+            sticky,
         }
+    }
+}
+
+/// Choose one of `candidates` (backends under the per-model concurrency cap)
+/// for a task of `user_id` requesting `model`.
+///
+/// Sticky models pick the backend with the highest rendezvous weight for the
+/// user. This pins a user to a stable backend (kv-cache reuse) while spreading
+/// distinct users across GPUs; when the preferred backend is capped, the
+/// next-ranked one takes over automatically.
+///
+/// Non-sticky models (`sticky: false`) ignore the user and balance load: the
+/// backend with the fewest requests in flight (across all models, since they
+/// share the GPU) wins, and ties go to the one that has served this model the
+/// least, so sequential requests rotate through idle backends.
+fn pick_backend_idx(
+    backends: &[BackendStatus],
+    candidates: &[usize],
+    user_id: &str,
+    model: &str,
+    sticky: bool,
+) -> Option<usize> {
+    if sticky {
+        candidates.iter().copied().max_by(|&a, &b| {
+            rendezvous_weight(user_id, &backends[a].url)
+                .cmp(&rendezvous_weight(user_id, &backends[b].url))
+                .then(a.cmp(&b))
+        })
+    } else {
+        candidates.iter().copied().min_by_key(|&i| {
+            let b = &backends[i];
+            (
+                b.active_requests,
+                b.processed_models.get(model).copied().unwrap_or(0),
+                i,
+            )
+        })
     }
 }
 
@@ -711,18 +751,10 @@ fn find_dispatchable_task(
             ModelRoute::Ready {
                 model,
                 backend_indices,
+                sticky,
             } => {
-                // Sticky selection: among backends still under the per-model
-                // concurrency cap, pick the one with the highest rendezvous
-                // weight for this user. This pins a user to a stable backend
-                // (kv-cache reuse) while spreading distinct users across GPUs;
-                // when the preferred backend is capped, the next-ranked one
-                // takes over automatically.
-                let backend_idx = backend_indices.iter().copied().max_by(|&a, &b| {
-                    rendezvous_weight(user_id, &backends[a].url)
-                        .cmp(&rendezvous_weight(user_id, &backends[b].url))
-                        .then(a.cmp(&b))
-                });
+                let backend_idx =
+                    pick_backend_idx(backends, backend_indices, user_id, model, *sticky);
 
                 if let Some(backend_idx) = backend_idx {
                     return Some(TaskPick::Dispatch {
@@ -1290,6 +1322,7 @@ mod tests {
             aliases: aliases.iter().map(|s| s.to_string()).collect(),
             max_concurrent_requests: 1,
             keep_alive: true,
+            sticky: true,
         }
     }
 
@@ -1616,6 +1649,93 @@ mod tests {
             }
             _ => panic!("expected dispatch"),
         }
+    }
+
+    /// Three backends serving `small:1b` (4 slots each), queue `n` requests
+    /// from one user and return the backend URL each one is dispatched to.
+    fn dispatch_urls(sticky: bool, n: usize) -> Vec<String> {
+        let state = create_test_state();
+        let mut model = parsed_model("small:1b", &[]);
+        model.max_concurrent_requests = 4;
+        model.sticky = sticky;
+        *state.model_config.write().unwrap() = ModelConfig {
+            models: vec![model],
+        };
+        {
+            let mut backends = state.backends.lock().lock_unwrap("backends");
+            for host in ["gpu1", "gpu2", "gpu3"] {
+                let mut b = test_backend(&["small:1b"]);
+                b.url = format!("http://{}:11434", host);
+                backends.push(b);
+            }
+        }
+
+        let mut urls = Vec::new();
+        let mut idx = 0;
+        for _ in 0..n {
+            let _rx = queue_task(&state, "alice", "small:1b");
+            match select_and_prepare_task(&state, &mut idx) {
+                SelectionResult::Dispatch(_, _, backend_idx, _) => {
+                    let backends = state.backends.lock().lock_unwrap("backends");
+                    urls.push(backends[backend_idx].url.clone());
+                }
+                _ => panic!("expected dispatch"),
+            }
+        }
+        urls
+    }
+
+    #[tokio::test]
+    async fn test_sticky_model_pins_user_to_one_backend() {
+        let urls = dispatch_urls(true, 3);
+        assert!(urls.iter().all(|u| u == &urls[0]), "got {:?}", urls);
+    }
+
+    #[tokio::test]
+    async fn test_non_sticky_model_spreads_one_user_across_backends() {
+        // Requests stay in flight, so least-connections must fan them out
+        // over all three backends before reusing one.
+        let urls = dispatch_urls(false, 6);
+        let first: HashSet<&String> = urls[..3].iter().collect();
+        assert_eq!(first.len(), 3, "got {:?}", urls);
+        for host in ["gpu1", "gpu2", "gpu3"] {
+            let url = format!("http://{}:11434", host);
+            assert_eq!(urls.iter().filter(|u| **u == url).count(), 2);
+        }
+    }
+
+    #[test]
+    fn test_non_sticky_idle_backends_rotate_by_processed_count() {
+        // Sequential requests (nothing in flight) must not all land on the
+        // first backend: ties go to the one that served the model least.
+        let mut backends: Vec<BackendStatus> = (1..=3)
+            .map(|n| {
+                let mut b = test_backend(&["small:1b"]);
+                b.url = format!("http://gpu{}:11434", n);
+                b
+            })
+            .collect();
+        backends[0].processed_models.insert("small:1b".into(), 2);
+        backends[1].processed_models.insert("small:1b".into(), 1);
+        backends[2].processed_models.insert("small:1b".into(), 2);
+
+        let pick =
+            |b: &[BackendStatus]| pick_backend_idx(b, &[0, 1, 2], "alice", "small:1b", false);
+        assert_eq!(pick(&backends), Some(1));
+
+        // Load on the GPU from any model outranks the processed count.
+        backends[1].active_requests = 1;
+        assert_eq!(pick(&backends), Some(0));
+    }
+
+    #[test]
+    fn test_sticky_defaults_to_true_in_yaml() {
+        let config: ModelConfig = serde_yaml::from_str(
+            "models:\n  - name: a\n    backends: [http://x]\n  - name: b\n    backends: [http://x]\n    sticky: false\n",
+        )
+        .unwrap();
+        assert!(config.models[0].sticky);
+        assert!(!config.models[1].sticky);
     }
 
     #[test]

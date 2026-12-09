@@ -65,6 +65,7 @@ models:
     backends: [http://host1:11434, http://host2:11434]
     aliases: [qwen3, qwen3:35b]
     keep_alive: true  # default: true; set to false for embedding models (dispatcher.rs:337)
+    sticky: true      # default: true; false = least-loaded backend per request instead of per-user pinning
 ```
 
 **users.yaml:**
@@ -92,6 +93,7 @@ Example systemd files in `examples/all-llama-proxy.service` and `examples/all-ll
 - Model availability and the tags cache compare full names via `model_names_match` (only a missing tag equals `:latest`); `qwen3:4b` on a backend does not satisfy configured `qwen3:35b`
 - `--ip-header` is read `--ip-header-trusted-hops` entries from the right (default 1), never the leftmost entry
 - SIGINT/SIGTERM are handled in `main` (`shutdown_signal`), which also removes a self-created dashboard socket; do not register signal listeners elsewhere
+- Backend choice lives in `pick_backend_idx` (dispatcher.rs): sticky models (default) pin a user to a backend via rendezvous hashing on `user_id` + backend URL for kv-cache reuse; `sticky: false` models pick the backend with the fewest `active_requests` (all models, since they share the GPU), ties broken by fewest `processed_models[model]`. Both only choose among backends under the model's `max_concurrent_requests` cap
 - Model aliases are resolved in-body before dispatch (dispatcher.rs:696) — the `model` JSON field is rewritten to the real name
 - `normalize_model_tag` (dispatcher.rs:751) appends `:latest` if no tag present
 - Max body limit: 1 GB (`MAX_BODY_BYTES`, dispatcher.rs), enforced inside `proxy_handler` **after** authentication — the handler takes the raw `Body` on purpose; do not switch it back to a `Bytes` extractor or add a body-buffering layer, or unauthenticated clients can make the proxy buffer 1 GB each
