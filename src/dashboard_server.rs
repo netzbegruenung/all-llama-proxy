@@ -29,6 +29,11 @@ impl DashboardServer {
     pub fn from_systemd() -> std::io::Result<Option<Self>> {
         let mut listenfd = listenfd::ListenFd::from_env();
         if let Some(unix_listener) = listenfd.take_unix_listener(0)? {
+            // systemd hands the socket over in blocking mode. Tokio requires
+            // non-blocking fds: otherwise `accept()` blocks a runtime worker
+            // thread until a TUI connects, starving every task queued on it
+            // (including the scheduler) and stalling the whole proxy.
+            unix_listener.set_nonblocking(true)?;
             let tokio_listener = tokio::net::UnixListener::from_std(unix_listener)?;
             info!("Dashboard activated via systemd socket");
             return Ok(Some(Self {
