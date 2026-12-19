@@ -40,6 +40,29 @@ fn rendezvous_weight(user_id: &str, backend_url: &str) -> u64 {
     hasher.finish()
 }
 
+/// Request bodies of at least this many bytes are pinned to the user's sticky
+/// backend and wait for it when it is busy; smaller ones may spill over to any
+/// free backend.
+///
+/// A long prompt is where kv-cache reuse pays off: re-evaluating it on a cold
+/// backend usually costs more than waiting for the warm one. A short prompt is
+/// cheap to evaluate anywhere, so leaving a GPU idle for it would be a waste.
+const STICKY_MIN_BODY_BYTES: usize = 30_000;
+
+/// The backend with the highest rendezvous weight for `user_id`, ties broken
+/// by the higher index.
+fn preferred_backend(
+    user_id: &str,
+    backends: &[BackendStatus],
+    candidates: &[usize],
+) -> Option<usize> {
+    candidates.iter().copied().max_by(|&a, &b| {
+        rendezvous_weight(user_id, &backends[a].url)
+            .cmp(&rendezvous_weight(user_id, &backends[b].url))
+            .then(a.cmp(&b))
+    })
+}
+
 /// Format duration showing only seconds if < 1 minute, otherwise minutes and seconds
 fn format_duration_short(d: std::time::Duration) -> String {
     let secs = d.as_secs();
@@ -587,9 +610,13 @@ enum ModelRoute {
     /// Backends are configured but none can take a task right now: offline,
     /// model not loaded, or at the per-model concurrency cap. Retry next pass.
     Busy,
-    /// Backends that can accept a task for `model` right now.
+    /// At least one backend can accept a task for `model` right now.
     Ready {
         model: String,
+        /// Every online backend serving the model, including ones at their
+        /// concurrency cap. A user's sticky backend is chosen among these.
+        eligible_indices: Vec<usize>,
+        /// The subset of `eligible_indices` still under the concurrency cap.
         backend_indices: Vec<usize>,
     },
 }
@@ -645,7 +672,8 @@ fn route_model(
     }
 
     let backend_indices: Vec<usize> = eligible
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|&i| backends[i].active_models.get(&model).copied().unwrap_or(0) < max_concurrency)
         .collect();
 
@@ -654,6 +682,7 @@ fn route_model(
     } else {
         ModelRoute::Ready {
             model,
+            eligible_indices: eligible,
             backend_indices,
         }
     }
@@ -678,8 +707,11 @@ enum TaskPick {
 /// Tasks whose model is only temporarily unroutable (backends offline or at
 /// their concurrency cap) are skipped instead of blocking everything behind
 /// them, so a backlog for one model cannot stall requests for other models.
-/// The scan always runs front to back, so tasks for the *same* model keep
-/// their FIFO order and a skipped task is retried before any later task.
+/// The scan always runs front to back, so a skipped task is retried before any
+/// later task. Tasks for the *same* model keep their FIFO order with one
+/// exception: a large task waiting for its busy sticky backend (see
+/// [`STICKY_MIN_BODY_BYTES`]) can be overtaken by a later small task that is
+/// free to run on another backend.
 fn find_dispatchable_task(
     state: &Arc<AppState>,
     backends: &[BackendStatus],
@@ -710,20 +742,28 @@ fn find_dispatchable_task(
             ModelRoute::Busy => continue,
             ModelRoute::Ready {
                 model,
+                eligible_indices,
                 backend_indices,
             } => {
-                // Sticky selection: among backends still under the per-model
-                // concurrency cap, pick the one with the highest rendezvous
-                // weight for this user. This pins a user to a stable backend
-                // (kv-cache reuse) while spreading distinct users across GPUs;
-                // when the preferred backend is capped, the next-ranked one
-                // takes over automatically.
-                let backend_idx = backend_indices.iter().copied().max_by(|&a, &b| {
-                    rendezvous_weight(user_id, &backends[a].url)
-                        .cmp(&rendezvous_weight(user_id, &backends[b].url))
-                        .then(a.cmp(&b))
-                });
+                // Sticky selection: every user has a preferred backend per
+                // model - the one with the highest rendezvous weight among the
+                // online backends serving it. This pins a user to a stable
+                // backend (kv-cache reuse) while spreading distinct users
+                // across GPUs.
+                //
+                // A large request waits for that backend when it is at its
+                // concurrency cap, because its prompt is only cached there. A
+                // small request is cheap to evaluate from scratch, so it spills
+                // over to the next-ranked backend with a free slot instead.
+                let backend_idx = if task.body.len() >= STICKY_MIN_BODY_BYTES {
+                    preferred_backend(user_id, backends, eligible_indices)
+                        .filter(|idx| backend_indices.contains(idx))
+                } else {
+                    preferred_backend(user_id, backends, backend_indices)
+                };
 
+                // `None` means a large request whose sticky backend is busy:
+                // skip it like a `Busy` route and retry on the next pass.
                 if let Some(backend_idx) = backend_idx {
                     return Some(TaskPick::Dispatch {
                         queue_idx,
@@ -1394,6 +1434,143 @@ mod tests {
                 resolved_model: None,
             });
         rx
+    }
+
+    /// Queue a chat request for `model` whose body is `body_len` bytes long.
+    fn queue_task_sized(
+        state: &Arc<AppState>,
+        user: &str,
+        model: &str,
+        body_len: usize,
+    ) -> mpsc::Receiver<crate::appstate::ResponsePart> {
+        let (tx, rx) = mpsc::channel(32);
+        let head = format!(r#"{{"model":"{}","prompt":""#, model);
+        let tail = r#""}"#;
+        let padding = "x".repeat(body_len - head.len() - tail.len());
+        let body = Bytes::from(format!("{head}{padding}{tail}"));
+        assert_eq!(body.len(), body_len);
+        state
+            .queues
+            .lock()
+            .lock_unwrap("queues")
+            .entry(user.to_string())
+            .or_insert_with(VecDeque::new)
+            .push_back(Task {
+                method: Method::POST,
+                path: "/api/chat".to_string(),
+                headers: HeaderMap::new(),
+                requested_model: peek_model_from_body(&body),
+                body,
+                responder: tx,
+                resolved_model: None,
+            });
+        rx
+    }
+
+    const STICKY_URLS: [&str; 2] = ["http://gpu-a:11434", "http://gpu-b:11434"];
+
+    /// Two backends serving `m:1b`, with alice's preferred one saturated.
+    /// Returns the state plus the (preferred, other) backend URLs.
+    fn state_with_busy_preferred_backend() -> (Arc<AppState>, &'static str, &'static str) {
+        let state = create_test_state();
+        *state.model_config.write().unwrap() = ModelConfig {
+            models: vec![parsed_model("m:1b", &[])],
+        };
+        let preferred = pick_backend("alice", &STICKY_URLS);
+        {
+            let mut backends = state.backends.lock().lock_unwrap("backends");
+            for (i, url) in STICKY_URLS.iter().enumerate() {
+                let mut backend = BackendStatus::new(url.to_string());
+                backend.configured_models = vec!["m:1b".to_string()];
+                if i == preferred {
+                    backend.active_models.insert("m:1b".to_string(), 1);
+                    backend.active_requests = 1;
+                }
+                backends.push(backend);
+            }
+        }
+        (state, STICKY_URLS[preferred], STICKY_URLS[1 - preferred])
+    }
+
+    #[tokio::test]
+    async fn test_small_request_spills_to_other_backend() {
+        let (state, _preferred, other) = state_with_busy_preferred_backend();
+        let _rx = queue_task_sized(&state, "alice", "m:1b", STICKY_MIN_BODY_BYTES - 1);
+
+        let mut idx = 0;
+        match select_and_prepare_task(&state, &mut idx) {
+            SelectionResult::Dispatch(_, _, _, url) => assert_eq!(url, other),
+            _ => panic!("a small request must spill over to the free backend"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_large_request_waits_for_sticky_backend() {
+        let (state, preferred, _other) = state_with_busy_preferred_backend();
+        let _rx = queue_task_sized(&state, "alice", "m:1b", STICKY_MIN_BODY_BYTES);
+
+        let mut idx = 0;
+        assert!(
+            matches!(
+                select_and_prepare_task(&state, &mut idx),
+                SelectionResult::Wait
+            ),
+            "a large request must wait for its sticky backend"
+        );
+        assert_eq!(state.queues.lock().lock_unwrap("queues")["alice"].len(), 1);
+
+        // Once the sticky backend frees up, the request goes there.
+        {
+            let mut backends = state.backends.lock().lock_unwrap("backends");
+            for backend in backends.iter_mut() {
+                backend.active_models.clear();
+                backend.active_requests = 0;
+            }
+        }
+        match select_and_prepare_task(&state, &mut idx) {
+            SelectionResult::Dispatch(_, _, _, url) => assert_eq!(url, preferred),
+            _ => panic!("the large request must run on the freed sticky backend"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_large_request_moves_on_when_sticky_backend_is_offline() {
+        // Stickiness must never strand a request on a dead backend.
+        let (state, preferred, other) = state_with_busy_preferred_backend();
+        state
+            .backends
+            .lock()
+            .lock_unwrap("backends")
+            .iter_mut()
+            .find(|b| b.url == preferred)
+            .unwrap()
+            .is_online = false;
+        let _rx = queue_task_sized(&state, "alice", "m:1b", STICKY_MIN_BODY_BYTES);
+
+        let mut idx = 0;
+        match select_and_prepare_task(&state, &mut idx) {
+            SelectionResult::Dispatch(_, _, _, url) => assert_eq!(url, other),
+            _ => panic!("the request must fall back to the online backend"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_waiting_large_request_does_not_block_later_small_one() {
+        let (state, _preferred, other) = state_with_busy_preferred_backend();
+        let _large = queue_task_sized(&state, "alice", "m:1b", STICKY_MIN_BODY_BYTES);
+        let _small = queue_task_sized(&state, "alice", "m:1b", 100);
+
+        let mut idx = 0;
+        match select_and_prepare_task(&state, &mut idx) {
+            SelectionResult::Dispatch(_, task, _, url) => {
+                assert_eq!(url, other);
+                assert!(task.body.len() < STICKY_MIN_BODY_BYTES);
+            }
+            _ => panic!("the small request must be dispatched past the waiting one"),
+        }
+        let queues = state.queues.lock().lock_unwrap("queues");
+        assert_eq!(queues["alice"].len(), 1);
+        assert!(queues["alice"][0].body.len() >= STICKY_MIN_BODY_BYTES);
     }
 
     /// A backend serving `busy:1b` (saturated at its cap of 1) and `idle:1b`.
