@@ -41,8 +41,8 @@ fn rendezvous_weight(user_id: &str, backend_url: &str) -> u64 {
 }
 
 /// Request bodies of at least this many bytes are pinned to the user's sticky
-/// backend and wait for it when it is busy; smaller ones may spill over to any
-/// free backend.
+/// backend and wait for it when it is busy; smaller ones go to the least-loaded
+/// backend so that all GPUs are put to use.
 ///
 /// A long prompt is where kv-cache reuse pays off: re-evaluating it on a cold
 /// backend usually costs more than waiting for the warm one. A short prompt is
@@ -60,6 +60,26 @@ fn preferred_backend(
         rendezvous_weight(user_id, &backends[a].url)
             .cmp(&rendezvous_weight(user_id, &backends[b].url))
             .then(a.cmp(&b))
+    })
+}
+
+/// The backend with the fewest requests in flight (across all models, since
+/// they share the GPU). Ties go to the user's rendezvous order, so an idle
+/// cluster still sends a user to their sticky backend.
+fn least_loaded_backend(
+    user_id: &str,
+    backends: &[BackendStatus],
+    candidates: &[usize],
+) -> Option<usize> {
+    candidates.iter().copied().min_by(|&a, &b| {
+        backends[a]
+            .active_requests
+            .cmp(&backends[b].active_requests)
+            .then_with(|| {
+                rendezvous_weight(user_id, &backends[b].url)
+                    .cmp(&rendezvous_weight(user_id, &backends[a].url))
+            })
+            .then(b.cmp(&a))
     })
 }
 
@@ -753,13 +773,14 @@ fn find_dispatchable_task(
                 //
                 // A large request waits for that backend when it is at its
                 // concurrency cap, because its prompt is only cached there. A
-                // small request is cheap to evaluate from scratch, so it spills
-                // over to the next-ranked backend with a free slot instead.
+                // small request is cheap to evaluate from scratch, so it goes
+                // to the least-loaded backend with a free slot instead, even
+                // while the sticky one still has room.
                 let backend_idx = if task.body.len() >= STICKY_MIN_BODY_BYTES {
                     preferred_backend(user_id, backends, eligible_indices)
                         .filter(|idx| backend_indices.contains(idx))
                 } else {
-                    preferred_backend(user_id, backends, backend_indices)
+                    least_loaded_backend(user_id, backends, backend_indices)
                 };
 
                 // `None` means a large request whose sticky backend is busy:
@@ -1501,6 +1522,28 @@ mod tests {
         match select_and_prepare_task(&state, &mut idx) {
             SelectionResult::Dispatch(_, _, _, url) => assert_eq!(url, other),
             _ => panic!("a small request must spill over to the free backend"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_small_requests_spread_before_sticky_backend_is_full() {
+        // With room for 3 per backend, the second small request must not
+        // stack onto the sticky backend while the other one sits idle.
+        let (state, preferred, other) = state_with_busy_preferred_backend();
+        state.model_config.write().unwrap().models[0].max_concurrent_requests = 3;
+        let _rx = queue_task_sized(&state, "alice", "m:1b", 100);
+
+        let mut idx = 0;
+        match select_and_prepare_task(&state, &mut idx) {
+            SelectionResult::Dispatch(_, _, _, url) => assert_eq!(url, other),
+            _ => panic!("the small request must go to the idle backend"),
+        }
+
+        // Both now hold one request: the tie goes back to the sticky backend.
+        let _rx2 = queue_task_sized(&state, "alice", "m:1b", 100);
+        match select_and_prepare_task(&state, &mut idx) {
+            SelectionResult::Dispatch(_, _, _, url) => assert_eq!(url, preferred),
+            _ => panic!("a tie must resolve to the sticky backend"),
         }
     }
 
