@@ -64,6 +64,7 @@ models:
     public_name: "qwen35"
     backends: [http://host1:11434, http://host2:11434]
     aliases: [qwen3, qwen3:35b]
+    mock_models: [qwen-old]  # also listed under these names in /api/tags and /v1/models; routed like aliases
     keep_alive: true  # default: true; set to false for embedding models (dispatcher.rs:337)
 ```
 

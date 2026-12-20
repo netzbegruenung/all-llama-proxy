@@ -266,15 +266,21 @@ pub fn build_tags_cache(state: &AppState, lists: &HashMap<String, Vec<BackendMod
                 })?;
                 let public_name = m.public_name.as_ref().unwrap_or(&m.name);
 
-                Some(crate::appstate::PublicModelInfo {
-                    name: public_name.clone(),
-                    model: public_name.clone(),
-                    modified_at: info.modified_at.clone(),
-                    size: info.size,
-                    digest: info.digest.clone(),
-                    details: info.details.clone(),
-                })
+                Some(
+                    std::iter::once(public_name)
+                        .chain(&m.mock_models)
+                        .map(|listed_name| crate::appstate::PublicModelInfo {
+                            name: listed_name.clone(),
+                            model: listed_name.clone(),
+                            modified_at: info.modified_at.clone(),
+                            size: info.size,
+                            digest: info.digest.clone(),
+                            details: info.details.clone(),
+                        })
+                        .collect::<Vec<_>>(),
+                )
             })
+            .flatten()
             .collect()
     };
 

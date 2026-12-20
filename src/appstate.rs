@@ -267,6 +267,12 @@ pub struct ParsedModel {
     #[serde(default)]
     pub aliases: Vec<String>,
 
+    /// Additional names under which this model is listed in /api/tags and
+    /// /v1/models (e.g. a retired name clients still check for). They also
+    /// resolve to this model like aliases.
+    #[serde(default)]
+    pub mock_models: Vec<String>,
+
     /// Maximum concurrent requests per backend for this model (default: 1)
     #[serde(default = "default_max_concurrent_requests")]
     pub max_concurrent_requests: usize,
@@ -375,6 +381,7 @@ impl ModelConfig {
             if model
                 .aliases
                 .iter()
+                .chain(&model.mock_models)
                 .any(|alias| model_names_match(alias, model_name))
             {
                 return Some(model.name.clone());
@@ -406,6 +413,7 @@ impl ModelConfig {
             model_names_match(&m.name, model_name)
                 || m.aliases
                     .iter()
+                    .chain(&m.mock_models)
                     .any(|alias| model_names_match(alias, model_name))
                 || m.public_name
                     .as_ref()

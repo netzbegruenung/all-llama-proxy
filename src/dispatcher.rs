@@ -1349,6 +1349,7 @@ mod tests {
             public_name: None,
             backends: vec!["http://localhost:11434".to_string()],
             aliases: aliases.iter().map(|s| s.to_string()).collect(),
+            mock_models: vec![],
             max_concurrent_requests: 1,
             keep_alive: true,
         }
@@ -1428,6 +1429,36 @@ mod tests {
         let (resolved, sent) = resolve(&config, "qwen3");
         assert_eq!(resolved.as_deref(), Some("qwen3"));
         assert_eq!(sent, "qwen3", "unknown model body must stay untouched");
+    }
+
+    #[test]
+    fn test_mock_models_are_listed_and_routable() {
+        let state = create_test_state();
+        let mut model = parsed_model("verdigado-think", &[]);
+        model.mock_models = vec!["verdigado-pro".to_string()];
+        *state.model_config.write().unwrap() = ModelConfig {
+            models: vec![model],
+        };
+
+        let info: crate::health::BackendModelInfo =
+            serde_json::from_str(r#"{"name":"verdigado-think"}"#).unwrap();
+        let lists = HashMap::from([("http://localhost:11434".to_string(), vec![info])]);
+        crate::health::build_tags_cache(&state, &lists);
+
+        let ids: Vec<String> = build_models_list(&state.cached_tags.read().unwrap())
+            .data
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec!["verdigado-think", "verdigado-pro"]);
+        assert_eq!(
+            find_model_by_name(&state, "verdigado-pro").map(|m| m.id),
+            Some("verdigado-pro".to_string())
+        );
+
+        let (resolved, sent) = resolve(&state.model_config.read().unwrap(), "verdigado-pro");
+        assert_eq!(resolved.as_deref(), Some("verdigado-think"));
+        assert_eq!(sent, "verdigado-think");
     }
 
     /// Queue a chat request for `model` and hand back the receiver, which the
